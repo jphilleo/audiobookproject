@@ -83,7 +83,23 @@ export class Analytics {
     const rows=[];for(const [day,bucket] of Object.entries(this.days))if(day>=cutoff)for(const [key,count] of Object.entries(bucket)){const [event,page,book,format,device,source]=JSON.parse(key);rows.push({day,event,page,book,format,device,source,count});}return rows;
   }
 }
-export async function installAnalytics(app,{routes,books,dir=process.env.ANALYTICS_DIR,password=process.env.ANALYTICS_PASSWORD,origin=process.env.PUBLIC_URL}={}) {
+async function readNarrationStatus(dir, titles) {
+  if (!dir) return null;
+  try {
+    const {active, updated, reason} = JSON.parse(await fs.readFile(path.join(dir, 'state.json'), 'utf8'));
+    if (typeof updated !== 'number' || !Number.isFinite(new Date(updated).getTime())) return null;
+    const title = titles.get(active) ?? null;
+    return {active: title ? active : null, title, updated, reason: typeof reason === 'string' ? reason : null};
+  } catch {
+    return null;
+  }
+}
+
+export async function installAnalytics(app,{
+  routes, books, bookTitles=new Map(), dir=process.env.ANALYTICS_DIR,
+  password=process.env.ANALYTICS_PASSWORD, origin=process.env.PUBLIC_URL,
+  narrationDir=process.env.NARRATION_WORKER_DIR,
+}={}) {
   if(!dir)return;
   if(!password || password.length<24 || !origin)throw new Error('Analytics requires a strong dashboard password and public URL');
   const stats=new Analytics({dir,routes,books});await stats.init();
@@ -110,7 +126,11 @@ export async function installAnalytics(app,{routes,books,dir=process.env.ANALYTI
     if(!crypto.timingSafeEqual(digest(decoded),digest(`admin:${password}`)))return res.status(401).set('WWW-Authenticate','Basic realm="Audiobook analytics", charset="UTF-8"').send('Sign in to view analytics.');next();
   });
   app.get('/admin/analytics',async(req,res)=>res.type('html').send(await fs.readFile(new URL('../views/analytics.html',import.meta.url),'utf8')));
-  app.get('/admin/analytics/data',(req,res)=>{const days=[1,7,30,90].includes(Number(req.query.days))?Number(req.query.days):30;res.json({rows:stats.report(days),funnel:stats.funnel(days)});});
+  app.get('/admin/analytics/data', async (req, res) => {
+    const days = [1,7,30,90].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+    const narration = await readNarrationStatus(narrationDir, bookTitles);
+    res.json({rows: stats.report(days), funnel: stats.funnel(days), narration});
+  });
   // Aggregate successful converter actions without reading uploaded content or identifiers.
   app.use((req,res,next)=>{
     if(!optedOut(req))res.on('finish',()=>{
