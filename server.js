@@ -30,6 +30,7 @@ const analytics = await installAnalytics(app, {
   routes: [...Object.keys(PAGES), ...Object.keys(INFO_PAGES), '/library', '/library/authors', '/requests',
     ...CATALOG.map(bookUrl), ...CATALOG.map(b=>`/library/authors/${b.authorSlug}`)],
   books: CATALOG.map(b=>b.slug),
+  bookTitles: new Map(CATALOG.map(({slug, title}) => [slug, title])),
 });
 if (DEV) devReload(app, root);
 // Pages: converter landing pages share views/app.html; info pages have their own views. All share the header/footer partials.

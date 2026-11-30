@@ -23,7 +23,7 @@ test('analytics strips private fields, rejects arbitrary pages/events and retain
 });
 test('collector requires same origin, honors opt-out, gates admin and never sets a tracking cookie',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'analytics-http-'));const app=express();app.use(express.json());
- const stats=await installAnalytics(app,{dir,routes,books,password:'a-long-random-test-password-only',origin:'https://example.com'});
+ const stats=await installAnalytics(app,{dir,routes,books,bookTitles:new Map([['book','A Public Book']]),narrationDir:dir,password:'a-long-random-test-password-only',origin:'https://example.com'});
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const url=`http://127.0.0.1:${server.address().port}`;
  const post=(body,headers={})=>fetch(url+'/api/analytics',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://example.com',...headers},body:JSON.stringify(body)});
  try{
@@ -33,8 +33,21 @@ test('collector requires same origin, honors opt-out, gates admin and never sets
  assert.equal(stats.report().length,0);
  assert.equal((await post({event:'request_confirmed',path:'/'})).status,400);
  const res=await post({event:'page_view',path:'/'});assert.equal(res.status,204);assert.equal(res.headers.get('set-cookie'),null);
- const report=await fetch(url+'/admin/analytics/data',{headers:{Authorization:'Basic '+Buffer.from('admin:a-long-random-test-password-only').toString('base64')}});
- assert.equal(report.status,200);assert.match(report.headers.get('cache-control'),/no-store/);assert.equal((await report.json()).rows[0].count,1);
+ const readReport=()=>fetch(url+'/admin/analytics/data',{headers:{Authorization:'Basic '+Buffer.from('admin:a-long-random-test-password-only').toString('base64')}});
+ const report=await readReport();
+ assert.equal(report.status,200);assert.match(report.headers.get('cache-control'),/no-store/);
+ const initial=await report.json();
+ assert.equal(initial.rows[0].count,1);
+ assert.equal(initial.narration,null);
+ const statePath=path.join(dir,'state.json');
+ const updated=1796014565436;
+ await fs.writeFile(statePath,JSON.stringify({updated,active:'book',reason:null,jobs:{book:{status:'generating'}},priorities:['book']}));
+ assert.deepEqual((await (await readReport()).json()).narration,{active:'book',title:'A Public Book',updated,reason:null});
+ assert.equal((await fetch(url+'/admin/analytics/data')).status,401);
+ await fs.writeFile(statePath,JSON.stringify({updated:updated+1000,active:null,reason:'Interactive conversion in progress'}));
+ assert.deepEqual((await (await readReport()).json()).narration,{active:null,title:null,updated:updated+1000,reason:'Interactive conversion in progress'});
+ await fs.writeFile(statePath,'{');
+ assert.equal((await (await readReport()).json()).narration,null);
  }finally{await stats.stop();await new Promise(r=>server.close(r));await fs.rm(dir,{recursive:true,force:true});}
 });
 test('browser sends sanitized paths and coarse sources, honors GPC and attributes playback to original book',async()=>{
