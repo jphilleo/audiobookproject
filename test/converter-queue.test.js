@@ -4,6 +4,24 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { converterTurn } from '../src/converter-scheduler.js';
+
+test('a new first chapter can jump ahead once, then the normal browser rotation gets a turn', () => {
+  const queue = [
+    { owner:'waiting-browser', firstChapter:false },
+    { owner:'returning-browser', firstChapter:false },
+    { owner:'returning-browser', firstChapter:true },
+    { owner:'another-browser', firstChapter:true },
+  ];
+  const lastServed = new Map([['waiting-browser', 10], ['returning-browser', 20], ['another-browser', 30]]);
+  const ownerOf = job => job.owner;
+  const first = converterTurn(queue, ownerOf, lastServed, false);
+  assert.deepEqual(first, { index:2, expedited:true });
+  queue.splice(first.index, 1);
+  lastServed.set('returning-browser', 40);
+  assert.deepEqual(converterTurn(queue, ownerOf, lastServed, first.expedited), { index:0, expedited:false });
+  assert.deepEqual(converterTurn([queue[2]], ownerOf, lastServed, false), { index:0, expedited:false });
+});
 
 test('converter recovery persists idle chapters and simultaneous requests respect the browser limit', async t => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'converter-queue-'));

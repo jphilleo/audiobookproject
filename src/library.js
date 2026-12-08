@@ -10,6 +10,7 @@ import { parsePdf } from "./pdf.js";
 import { chunkText, chapterChunks, synthesize, SAMPLE_RATE } from "./tts.js";
 import { floatToPcm16, silence, encodeChapter, buildAudiobook } from "./audio.js";
 import { summarizeConverterQueue } from "./converter-status.js";
+import { converterTurn } from "./converter-scheduler.js";
 
 export const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(import.meta.dirname, "..", "data", "books"));
 
@@ -21,8 +22,10 @@ export const PRICING = {
 
 const books = new Map(); // id -> book (metadata + chapter status; text lives on disk)
 const bookWrites = new WeakMap();
-const queue = []; // { bookId, index }
+const queue = []; // { bookId, index, firstChapter }
+const startedBooks = new WeakSet();
 let working = false;
+let previousTurnExpedited = false;
 
 // Limits for a shared server. One visitor can have this many books narrating at once.
 export const MAX_ACTIVE_BOOKS = Number(process.env.MAX_ACTIVE_BOOKS || 2);
@@ -145,20 +148,6 @@ export async function deleteExpired() {
   }
 }
 
-// The queue position of the next chapter: the first one belonging to the visitor served longest ago.
-function nextTurn() {
-  let best = 0, bestTime = Infinity;
-  const seen = new Set();
-  for (const [i, item] of queue.entries()) {
-    const owner = books.get(item.bookId)?.ownerId;
-    if (seen.has(owner)) continue;
-    seen.add(owner);
-    const t = lastServed.get(owner) ?? 0;
-    if (t < bestTime) { best = i; bestTime = t; }
-  }
-  return best;
-}
-
 function requireFreeNarrationSlot(book) {
   requireIdleNarration(book);
   const busy = [...books.values()].filter((b) => b.ownerId === book.ownerId && b.id !== book.id && b.chapters.some((c) => c.status === "queued" || c.status === "working"));
@@ -199,7 +188,9 @@ export async function startNarration(id, { voice, speed = 1, chapters }) {
   }
   // A cancellation or deletion can arrive while the metadata write is in flight.
   if (book.chapters === selectedChapters && books.get(id) === book) {
-    for (const ch of selectedChapters) if (ch.status === "queued") queue.push({ bookId: id, index: ch.index });
+    const queued = selectedChapters.filter(ch => ch.status === "queued");
+    const first = !startedBooks.has(book) && !previous.chapters.some(ch => ch.status === "done") ? queued[0] : null;
+    for (const ch of queued) queue.push({ bookId: id, index: ch.index, firstChapter: ch === first });
     void runQueue();
   }
   return book;
@@ -219,11 +210,14 @@ async function runQueue() {
   working = true;
   try {
     while (queue.length) {
-      const { bookId, index } = queue.splice(nextTurn(), 1)[0];
+      const turn = converterTurn(queue, job => books.get(job.bookId)?.ownerId, lastServed, previousTurnExpedited);
+      const { bookId, index } = queue.splice(turn.index, 1)[0];
       const book = books.get(bookId);
-      if (book) lastServed.set(book.ownerId, Date.now());
       const ch = book?.chapters[index];
       if (!ch || ch.status !== "queued") continue;
+      previousTurnExpedited = turn.expedited;
+      lastServed.set(book.ownerId, Date.now());
+      startedBooks.add(book);
       book.cancelRequested = false;
       try {
         await narrateChapter(book, ch);
@@ -237,6 +231,7 @@ async function runQueue() {
     }
   } finally {
     working = false;
+    previousTurnExpedited = false;
   }
 }
 
