@@ -34,8 +34,11 @@ async function health() {
   try {const r=await fetch(process.env.WORKER_HEALTH_URL || 'http://127.0.0.1:4800/',{signal:AbortSignal.timeout(2000)});await r.arrayBuffer();if(!r.ok||Date.now()-started>750)return 'Website response time';}catch{return 'Website unavailable';}
   const books=process.env.DATA_DIR || '/var/lib/audiobook/books';
   for(const dir of await fs.readdir(books).catch(()=>[])) {
-    const b=await read(path.join(books,dir,'book.json'),{});
-    if(b.chapters?.some(c=>['queued','working'].includes(c.status)))return 'Interactive conversion in progress';
+    const b=await read(path.join(books,dir,'book.json'),{}).catch(error=>{
+      if(error instanceof SyntaxError)return null;
+      throw error;
+    });
+    if(b?.id===dir&&Number.isFinite(Date.parse(b.createdAt))&&Array.isArray(b.chapters)&&b.chapters.some(c=>['queued','working'].includes(c?.status)))return 'Interactive conversion in progress';
   }
   return null;
 }

@@ -25,16 +25,17 @@ test('analytics strips private fields, rejects arbitrary pages/events and retain
 test('collector requires same origin, honors opt-out, gates admin and never sets a tracking cookie',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'analytics-http-'));const app=express();app.use(express.json());
  const publicBooks = [{slug:'book', authorSlug:'author', title:'A Public Book', author:'Jane Author', ready:true}];
- const upload = (title, author, statuses) => ({title, author, id:'private-id', ownerId:'private-owner',
-   chapters:statuses.map(status=>({status, selected:true}))});
+ const now = Date.now();
+ const upload = (title, author, statuses, ownerId='private-owner') => ({title, author, id:'private-id', ownerId,
+   chapters:statuses.map(status=>({status, selected:true, words:20, completedAt: status === 'done' ? now-1000 : undefined}))});
  const converterStatus = () => summarizeConverterQueue([
    upload('A PUBLIC BOOK!', 'Author, Jane', ['working','queued']),
    upload('A Public Book', 'Jane Author', ['queued']),
    upload('Unpublished manuscript', 'Private Person', ['queued','done']),
-   upload('Unpublished manuscript', 'Private Person', ['queued']),
+   upload('Unpublished manuscript', 'Private Person', ['queued'], 'other-private-owner'),
    upload('Previously finished', 'Private Person', ['done']),
    upload('Idle upload', 'Private Person', ['idle']),
- ], publicBooks);
+ ], publicBooks, now);
  const stats=await installAnalytics(app,{dir,routes,books,bookTitles:new Map([['book','A Public Book']]),narrationDir:dir,converterStatus,password:'a-long-random-test-password-only',origin:'https://example.com'});
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const url=`http://127.0.0.1:${server.address().port}`;
  const post=(body,headers={})=>fetch(url+'/api/analytics',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://example.com',...headers},body:JSON.stringify(body)});
@@ -53,6 +54,7 @@ test('collector requires same origin, honors opt-out, gates admin and never sets
  assert.equal(initial.narration,null);
  assert.deepEqual(initial.converter,{
    pendingBooks:4, queuedChapters:4, workingChapters:1, completedBooks:1,
+   chaptersFinishedLastHour:2, largestBrowserQueueShare:0.75,
    duplicateGroups:2, extraUploads:2,
    catalogMatches:[{title:'A Public Book', url:'/library/author/book', uploads:2, ready:true}],
  });

@@ -10,26 +10,27 @@ const MAX_CHUNK_CHARS = 380; // Kokoro truncates past ~510 phoneme tokens.
 let worker;
 let nextId = 0;
 const pending = new Map();
+function resetWorker(instance, error) {
+  if (worker !== instance) return;
+  worker = null;
+  for (const p of pending.values()) {
+    clearTimeout(p.timer);
+    p.reject(error);
+  }
+  pending.clear();
+}
 function call(msg) {
   if (!worker) {
-    worker = new Worker(new URL("./tts-worker.js", import.meta.url));
-    worker.on("message", ({ id, result, error }) => {
+    const instance = worker = new Worker(new URL("./tts-worker.js", import.meta.url));
+    instance.on("message", ({ id, result, error }) => {
+      if (worker !== instance) return;
       const p = pending.get(id);
       pending.delete(id);
       clearTimeout(p?.timer);
       error ? p?.reject(new Error(error)) : p?.resolve(result);
     });
-    const instance=worker;
-    worker.on("exit", () => {
-      if(worker !== instance) return;
-      for(const p of pending.values()){ clearTimeout(p.timer); p.reject(new Error("Speech worker exited; retry narration")); }
-      pending.clear(); worker=null;
-    });
-    worker.on("error", (err) => {
-      for (const p of pending.values()) { clearTimeout(p.timer); p.reject(err); }
-      pending.clear();
-      worker = null;
-    });
+    instance.on("exit", () => resetWorker(instance, new Error("Speech worker exited; retry narration")));
+    instance.on("error", (err) => resetWorker(instance, err));
   }
   const id = nextId++;
   return new Promise((resolve, reject) => {
@@ -43,7 +44,12 @@ function call(msg) {
 }
 
 export const planNarration = (text, voice) => call({ type: "plan", text: prepareSpeechInput(text, { voice }), voice });
-export const closeTts = async () => { const current=worker; worker=null; if(current) await current.terminate(); };
+export async function closeTts() {
+  const instance = worker;
+  if (!instance) return;
+  resetWorker(instance, new Error("Speech worker closed"));
+  await instance.terminate();
+}
 
 export const loadTts = () => call({ type: "ready" });
 
@@ -51,7 +57,10 @@ export const loadTts = () => call({ type: "ready" });
 const ACCENTS = { a: "American", b: "British" };
 let voicesPromise;
 export async function listVoices() {
-  voicesPromise ??= call({ type: "voices" });
+  voicesPromise ??= call({ type: "voices" }).catch(err => {
+    voicesPromise = undefined;
+    throw err;
+  });
   return Object.entries(await voicesPromise).map(([id, v]) => ({
     id,
     name: v.name || id.split("_")[1],

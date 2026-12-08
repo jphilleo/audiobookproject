@@ -2,6 +2,7 @@ import { narrationFingerprint, requireIdleNarration } from "./narration-version.
 // Book storage on disk and the single background worker that narrates chapters.
 import fs from "node:fs/promises";
 import { createWriteStream } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import crypto from "node:crypto";
 import { parseEpub } from "./epub.js";
@@ -19,6 +20,7 @@ export const PRICING = {
 };
 
 const books = new Map(); // id -> book (metadata + chapter status; text lives on disk)
+const bookWrites = new WeakMap();
 const queue = []; // { bookId, index }
 let working = false;
 
@@ -45,20 +47,33 @@ const bookDir = (id) => path.join(DATA_DIR, id);
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", ndash: "–", mdash: "—", hellip: "…" };
 const decodeEntities = (s) => s?.replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (m, e) =>
   e[0] !== "#" ? ENTITIES[e.toLowerCase()] ?? m : String.fromCodePoint(/x/i.test(e[1]) ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10)));
-const save = (book) => fs.writeFile(path.join(bookDir(book.id), "book.json"), JSON.stringify(book, null, 2));
+function save(book) {
+  const file = path.join(bookDir(book.id), "book.json");
+  const contents = JSON.stringify(book, null, 2);
+  const write = (bookWrites.get(book) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    await fs.writeFile(`${file}.tmp`, contents, { mode: 0o600 });
+    await fs.rename(`${file}.tmp`, file);
+  });
+  bookWrites.set(book, write);
+  return write;
+}
 
 export async function loadLibrary() {
   await fs.mkdir(DATA_DIR, { recursive: true });
   for (const id of await fs.readdir(DATA_DIR)) {
+    let book, interrupted;
     try {
-      const book = JSON.parse(await fs.readFile(path.join(bookDir(id), "book.json"), "utf8"));
+      book = JSON.parse(await fs.readFile(path.join(bookDir(id), "book.json"), "utf8"));
+      if (book?.id !== id || !Number.isFinite(Date.parse(book.createdAt)) || !Array.isArray(book.chapters)) continue;
+      interrupted = book.chapters.some(ch => ch.status === "queued" || ch.status === "working");
       // Anything interrupted by a restart goes back to idle.
-      for (const ch of book.chapters) if (ch.status !== "done") Object.assign(ch, { status: "idle", progress: 0 });
+      for (const ch of book.chapters) if (ch.status !== "done") Object.assign(ch, { status: "idle", progress: 0, etaSeconds: 0 });
       book.title = decodeEntities(book.title);
       book.author = decodeEntities(book.author);
       for (const ch of book.chapters) ch.title = decodeEntities(ch.title);
-      books.set(id, book);
-    } catch {}
+    } catch { continue; }
+    if (interrupted) await save(book);
+    books.set(id, book);
   }
 }
 
@@ -144,36 +159,49 @@ function nextTurn() {
   return best;
 }
 
-export async function startNarration(id, { voice, speed = 1, chapters }) {
-  const book = books.get(id);
-  if (!book) throw new Error("Book not found");
-  await checkSpace();
-  const busy = [...books.values()].filter((b) => b.ownerId === book.ownerId && b.id !== id && b.chapters.some((c) => c.status === "queued" || c.status === "working"));
+function requireFreeNarrationSlot(book) {
+  requireIdleNarration(book);
+  const busy = [...books.values()].filter((b) => b.ownerId === book.ownerId && b.id !== book.id && b.chapters.some((c) => c.status === "queued" || c.status === "working"));
   if (busy.length >= MAX_ACTIVE_BOOKS) {
     throw new Error(`You already have ${busy.length} books narrating. Wait for one to finish, or stop one, and then start this one.`);
   }
+}
+
+export async function startNarration(id, { voice, speed = 1, chapters }) {
+  const book = books.get(id);
+  if (!book) throw new Error("Book not found");
+  requireFreeNarrationSlot(book);
+  await checkSpace();
   const wanted = new Set(chapters);
   const fingerprints = new Map(await Promise.all(book.chapters.filter(ch => wanted.has(ch.index)).map(async ch => {
     const text = await fs.readFile(path.join(bookDir(id), "text", `${ch.index}.txt`), "utf8");
     return [ch.index, narrationFingerprint({title: ch.title, text, voice, speed})];
   })));
-  // No await between this guard and marking chapters queued: concurrent requests
-  // cannot alter settings after another request has reserved the book.
-  requireIdleNarration(book);
-  book.voice = voice;
-  book.speed = speed;
-  for (const ch of book.chapters) {
-    ch.selected = wanted.has(ch.index);
+  if (books.get(id) !== book) throw new Error("Book not found");
+  // Reserve the slot after all asynchronous preparation, before another request can claim it.
+  requireFreeNarrationSlot(book);
+  const previous = { chapters: book.chapters, voice: book.voice, speed: book.speed, built: book.built, cancelRequested: book.cancelRequested };
+  const selectedChapters = book.chapters.map(ch => {
+    const selected = wanted.has(ch.index);
     const fingerprint = fingerprints.get(ch.index);
     // Re-narrate if the voice changed; otherwise keep finished chapters.
-    if (ch.selected && (ch.status !== "done" || ch.voice !== voice || ch.speed !== speed || ch.fingerprint !== fingerprint) && ch.status !== "queued" && ch.status !== "working") {
-      Object.assign(ch, { status: "queued", progress: 0 });
-      queue.push({ bookId: id, index: ch.index });
+    if (selected && (ch.status !== "done" || ch.voice !== voice || ch.speed !== speed || ch.fingerprint !== fingerprint)) {
+      return { ...ch, selected, status: "queued", progress: 0 };
     }
+    return { ...ch, selected };
+  });
+  Object.assign(book, { chapters: selectedChapters, voice, speed, built: {}, cancelRequested: false });
+  try {
+    await save(book);
+  } catch (err) {
+    if (book.chapters === selectedChapters && !book.cancelRequested) Object.assign(book, previous);
+    throw err;
   }
-  book.built = {};
-  await save(book);
-  runQueue();
+  // A cancellation or deletion can arrive while the metadata write is in flight.
+  if (book.chapters === selectedChapters && books.get(id) === book) {
+    for (const ch of selectedChapters) if (ch.status === "queued") queue.push({ bookId: id, index: ch.index });
+    void runQueue();
+  }
   return book;
 }
 
@@ -200,10 +228,12 @@ async function runQueue() {
       try {
         await narrateChapter(book, ch);
       } catch (err) {
-        console.error(`Chapter ${index} of ${book.title} failed:`, err);
+        if (!book.cancelRequested) console.error("Converter chapter failed:", err.code || err.name);
         Object.assign(ch, { status: book.cancelRequested ? "idle" : "error", error: String(err.message || err) });
       }
-      await save(book);
+      if (books.get(bookId) === book) {
+        await save(book).catch(err => console.error("Converter metadata write failed:", err.code || err.name));
+      }
     }
   } finally {
     working = false;
@@ -211,6 +241,7 @@ async function runQueue() {
 }
 
 async function narrateChapter(book, ch) {
+  Object.assign(ch, { status: "working", progress: 0, error: null });
   const dir = bookDir(book.id);
   const text = await fs.readFile(path.join(dir, "text", `${ch.index}.txt`), "utf8");
   // The parser strips chapter headings from the text, so the title is always announced first.
@@ -219,28 +250,34 @@ async function narrateChapter(book, ch) {
   const chunks = chapterChunks(ch.title, text);
 
   const pcmPath = path.join(dir, "audio", `${ch.index}.pcm`);
-  const out = createWriteStream(pcmPath);
+  const encodedPath = path.join(dir, "audio", `${ch.index}.tmp.m4a`);
   let bytes = 0;
-  const write = (buf) => { bytes += buf.length; return new Promise((r) => (out.write(buf) ? r() : out.once("drain", r))); };
-
-  Object.assign(ch, { status: "working", progress: 0, error: null });
   const started = Date.now();
-  try {
+  async function* pcm() {
     for (let i = 0; i < chunks.length; i++) {
       if (book.cancelRequested) throw new Error("Cancelled");
       const audio = await synthesize(chunks[i].text, voice, speed);
-      await write(floatToPcm16(audio));
-      await write(silence(chunks[i].paragraphEnd ? 0.45 : 0.12));
+      const samples = floatToPcm16(audio);
+      const pause = silence(chunks[i].paragraphEnd ? 0.45 : 0.12);
+      bytes += samples.length + pause.length;
+      yield samples;
+      yield pause;
       ch.progress = (i + 1) / chunks.length;
       // Rough ETA from throughput so far.
       ch.etaSeconds = Math.round(((Date.now() - started) / (i + 1)) * (chunks.length - i - 1) / 1000);
     }
-  } finally {
-    await new Promise((r) => out.end(r));
   }
 
-  await encodeChapter(pcmPath, path.join(dir, "audio", `${ch.index}.m4a`));
-  await fs.rm(pcmPath, { force: true });
+  try {
+    await pipeline(pcm(), createWriteStream(pcmPath));
+    if (book.cancelRequested) throw new Error("Cancelled");
+    await encodeChapter(pcmPath, encodedPath);
+    if (book.cancelRequested) throw new Error("Cancelled");
+    await fs.rename(encodedPath, audioPath(book.id, ch.index));
+  } finally {
+    await Promise.all([pcmPath, encodedPath].map(file =>
+      fs.rm(file, { force: true }).catch(err => console.error("Converter audio cleanup failed:", err.code || err.name))));
+  }
   Object.assign(ch, {
     status: "done",
     progress: 1,
@@ -248,6 +285,7 @@ async function narrateChapter(book, ch) {
     voice,
     speed,
     fingerprint,
+    completedAt: Date.now(),
     durationMs: Math.round((bytes / 2 / SAMPLE_RATE) * 1000),
   });
 }
