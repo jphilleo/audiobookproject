@@ -128,15 +128,39 @@ const byId = (req) => { const b = lib.getBook(req.params.id); if (!b) throw new 
 app.get("/api/voices", wrap(async (_req, res) => res.json({ voices: await listVoices(), pricing: lib.PRICING })));
 
 const previewCache = new Map();
+const previewRenders = new Map();
+const MAX_PREVIEW_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_PENDING_PREVIEWS = 8;
+let previewCacheBytes = 0;
 app.get("/api/preview", wrap(async (req, res) => {
   const voice = String(req.query.voice || "af_heart");
   const text = String(req.query.text || "It was the best of times, it was the worst of times.").slice(0, 300);
-  const key = `${voice}|${text}`;
-  if (!previewCache.has(key)) {
-    const pcm = floatToPcm16(await synthesize(text, voice));
-    previewCache.set(key, Buffer.concat([wavHeader(pcm.length), pcm]));
+  const key = crypto.createHash("sha256").update(JSON.stringify([voice, text])).digest("hex");
+  const cached = previewCache.get(key);
+  if (cached) return res.type("audio/wav").send(cached);
+
+  let render = previewRenders.get(key);
+  if (!render) {
+    if (previewRenders.size >= MAX_PENDING_PREVIEWS) {
+      return res.set("Retry-After", "2").status(503).json({ error: "Voice previews are busy. Try again in a moment." });
+    }
+    render = synthesize(text, voice).then(samples => {
+      const pcm = floatToPcm16(samples);
+      const audio = Buffer.concat([wavHeader(pcm.length), pcm]);
+      if (audio.length <= MAX_PREVIEW_CACHE_BYTES) {
+        while (previewCacheBytes + audio.length > MAX_PREVIEW_CACHE_BYTES) {
+          const oldest = previewCache.keys().next().value;
+          previewCacheBytes -= previewCache.get(oldest).length;
+          previewCache.delete(oldest);
+        }
+        previewCache.set(key, audio);
+        previewCacheBytes += audio.length;
+      }
+      return audio;
+    }).finally(() => previewRenders.delete(key));
+    previewRenders.set(key, render);
   }
-  res.type("audio/wav").send(previewCache.get(key));
+  res.type("audio/wav").send(await render);
 }));
 
 app.get("/api/books", (req, res) => res.json({ books: lib.listBooks(req.ownerId).map(publicBook) }));
@@ -220,7 +244,8 @@ await lib.loadLibrary();
 await lib.deleteExpired();
 setInterval(() => lib.deleteExpired().catch((err) => console.error("Cleanup failed:", err)), 3600000);
 app.listen(PORT, () => console.log(`Audiobook prototype on http://localhost:${PORT}`));
-loadTts().then(() => console.log("Kokoro voice model loaded"));
+loadTts().then(() => console.log("Kokoro voice model loaded"))
+  .catch(err => console.error("Kokoro warmup failed:", err.code || err.name));
 
 // Finish writing aggregate counts before a normal deployment shutdown.
 if (analytics) process.on('SIGTERM', () => analytics.stop().finally(()=>process.exit(0)));

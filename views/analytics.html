@@ -19,6 +19,9 @@ function showConverter(status) {
     ['Uploads with pending narration', status.pendingBooks],
     ['Chapters waiting', status.queuedChapters],
     ['Chapters rendering', status.workingChapters],
+    ['Chapters finished in the last hour', status.chaptersFinishedLastHour ?? '—'],
+    ['Largest browser share of queued words', status.largestBrowserQueueShare == null
+      ? '—' : status.largestBrowserQueueShare.toLocaleString(undefined,{style:'percent',maximumFractionDigits:1})],
     ['Completed uploads still retained', status.completedBooks],
     ['Repeated title-and-author groups', status.duplicateGroups],
     ['Extra uploads in repeated groups', status.extraUploads],
