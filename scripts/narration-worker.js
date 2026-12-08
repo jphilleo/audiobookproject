@@ -29,17 +29,9 @@ async function health() {
   const disk=await fs.statfs(root);if(disk.bavail*disk.bsize<20e9)return 'Low disk space';
   const mem=await fs.readFile('/proc/meminfo','utf8');if(Number(mem.match(/MemAvailable:\s+(\d+)/)?.[1]||0)<1500000)return 'Low available memory';
   const pressure=await fs.readFile('/proc/pressure/memory','utf8');if(Number(pressure.match(/some avg10=([\d.]+)/)?.[1]||0)>1)return 'Memory pressure';
-  // Website response time and active converter requests take precedence over catalog work.
+  // CPU and I/O limits give interactive work priority. Yield if the website or VPS is stressed.
   const started=Date.now();
   try {const r=await fetch(process.env.WORKER_HEALTH_URL || 'http://127.0.0.1:4800/',{signal:AbortSignal.timeout(2000)});await r.arrayBuffer();if(!r.ok||Date.now()-started>750)return 'Website response time';}catch{return 'Website unavailable';}
-  const books=process.env.DATA_DIR || '/var/lib/audiobook/books';
-  for(const dir of await fs.readdir(books).catch(()=>[])) {
-    const b=await read(path.join(books,dir,'book.json'),{}).catch(error=>{
-      if(error instanceof SyntaxError)return null;
-      throw error;
-    });
-    if(b?.id===dir&&Number.isFinite(Date.parse(b.createdAt))&&Array.isArray(b.chapters)&&b.chapters.some(c=>['queued','working'].includes(c?.status)))return 'Interactive conversion in progress';
-  }
   return null;
 }
 async function run(script,args,job) {

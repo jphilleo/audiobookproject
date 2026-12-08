@@ -9,8 +9,9 @@ of narration/state.json. Confirmed, unexpired reader requests rank ahead of the
 catalog, oldest request first. Multiple readers share one recording. Publication
 is required before the web process sends delivery emails.
 
-Every 10 seconds the worker checks requests, interactive converter jobs, free
-memory, memory pressure, disk and local website response time. It yields after
+Every 10 seconds the worker checks requests, free memory, memory pressure, disk
+and local website response time. It can run alongside private conversions within
+its existing CPU and I/O limits. It yields after
 the current durable speech chunk when necessary. Checking/encoding children stay
 inside the resource limits. Repeated failures back off, then quarantine after
 three failures. Pauses and restarts do not count as failures.
@@ -43,3 +44,25 @@ Inspect: systemctl status audiobook-narration; narration/state.json (no email
 addresses); narration/<slug>.log. Stop: systemctl stop audiobook-narration.
 Failed jobs need operator review before resetting status=queued and failures=0
 while the worker is stopped. Website remains independent.
+
+## Compare converter worker counts on the VPS
+
+The private converter can expedite one new upload's first selected chapter at a
+chapter boundary, then gives the next turn to the normal browser rotation.
+Production still uses one speech worker.
+
+During a quiet period, compare one warm speech worker pinned to two Linux CPUs
+with two warm workers pinned to one CPU each. Use CPU numbers allowed on the
+host. The example uses the catalog service's CPU allowance and runs with low
+CPU priority.
+
+```sh
+sudo systemd-run --scope -p AllowedCPUs=2,3 -p CPUWeight=10 -p MemoryMax=3G \
+  sudo -u audiobook nice -n 15 /usr/bin/node /opt/audiobook/app/scripts/benchmark-converter.mjs 2,3
+```
+
+Both modes render two simulated uploads of the same public-domain sample. The
+report includes time to the first chapter for each upload, total audio per wall
+minute, separate speech and encoding times, and per-process peak RSS. Warm-up
+is outside the timed measurements. The benchmark uses temporary audio and does
+not change production jobs or reveal uploaded book data.
