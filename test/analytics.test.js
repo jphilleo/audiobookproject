@@ -6,6 +6,7 @@ import path from 'node:path';
 import express from 'express';
 import vm from 'node:vm';
 import {Analytics,installAnalytics} from '../src/analytics.js';
+import {summarizeConverterQueue} from '../src/converter-status.js';
 const routes=['/','/library/a/book','/requests'];const books=['book'];
 test('analytics strips private fields, rejects arbitrary pages/events and retains only 90 days',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'analytics-'));let now=new Date('2026-11-20T12:00:00Z');
@@ -23,7 +24,18 @@ test('analytics strips private fields, rejects arbitrary pages/events and retain
 });
 test('collector requires same origin, honors opt-out, gates admin and never sets a tracking cookie',async()=>{
  const dir=await fs.mkdtemp(path.join(os.tmpdir(),'analytics-http-'));const app=express();app.use(express.json());
- const stats=await installAnalytics(app,{dir,routes,books,bookTitles:new Map([['book','A Public Book']]),narrationDir:dir,password:'a-long-random-test-password-only',origin:'https://example.com'});
+ const publicBooks = [{slug:'book', authorSlug:'author', title:'A Public Book', author:'Jane Author', ready:true}];
+ const upload = (title, author, statuses) => ({title, author, id:'private-id', ownerId:'private-owner',
+   chapters:statuses.map(status=>({status, selected:true}))});
+ const converterStatus = () => summarizeConverterQueue([
+   upload('A PUBLIC BOOK!', 'Author, Jane', ['working','queued']),
+   upload('A Public Book', 'Jane Author', ['queued']),
+   upload('Unpublished manuscript', 'Private Person', ['queued','done']),
+   upload('Unpublished manuscript', 'Private Person', ['queued']),
+   upload('Previously finished', 'Private Person', ['done']),
+   upload('Idle upload', 'Private Person', ['idle']),
+ ], publicBooks);
+ const stats=await installAnalytics(app,{dir,routes,books,bookTitles:new Map([['book','A Public Book']]),narrationDir:dir,converterStatus,password:'a-long-random-test-password-only',origin:'https://example.com'});
  const server=app.listen(0,'127.0.0.1');await new Promise(r=>server.once('listening',r));const url=`http://127.0.0.1:${server.address().port}`;
  const post=(body,headers={})=>fetch(url+'/api/analytics',{method:'POST',headers:{'Content-Type':'application/json',Origin:'https://example.com',...headers},body:JSON.stringify(body)});
  try{
@@ -39,13 +51,33 @@ test('collector requires same origin, honors opt-out, gates admin and never sets
  const initial=await report.json();
  assert.equal(initial.rows[0].count,1);
  assert.equal(initial.narration,null);
+ assert.deepEqual(initial.converter,{
+   pendingBooks:4, queuedChapters:4, workingChapters:1, completedBooks:1,
+   duplicateGroups:2, extraUploads:2,
+   catalogMatches:[{title:'A Public Book', url:'/library/author/book', uploads:2, ready:true}],
+ });
+ for(const value of ['Unpublished manuscript','Private Person','private-id','private-owner']) {
+   assert.ok(!JSON.stringify(initial).includes(value));
+ }
  const statePath=path.join(dir,'state.json');
- const updated=1796014565436;
- await fs.writeFile(statePath,JSON.stringify({updated,active:'book',reason:null,jobs:{book:{status:'generating'}},priorities:['book']}));
- assert.deepEqual((await (await readReport()).json()).narration,{active:'book',title:'A Public Book',updated,reason:null});
+ const updated=Date.now();
+ await fs.writeFile(statePath,JSON.stringify({updated,active:'book',reason:null,jobs:{
+   book:{status:'generating'},
+   recent:{status:'complete',completed:updated-864e5},
+   old:{status:'complete',completed:updated-8*864e5},
+   legacy:{status:'complete'},
+   failed:{status:'failed',completed:updated},
+ },priorities:['book']}));
+ assert.deepEqual((await (await readReport()).json()).narration,{
+   active:'book',title:'A Public Book',updated,reason:null,stage:'generating',
+   completedTotal:3,completedLast7Days:1,
+ });
  assert.equal((await fetch(url+'/admin/analytics/data')).status,401);
  await fs.writeFile(statePath,JSON.stringify({updated:updated+1000,active:null,reason:'Interactive conversion in progress'}));
- assert.deepEqual((await (await readReport()).json()).narration,{active:null,title:null,updated:updated+1000,reason:'Interactive conversion in progress'});
+ assert.deepEqual((await (await readReport()).json()).narration,{
+   active:null,title:null,updated:updated+1000,reason:'Interactive conversion in progress',
+   stage:null,completedTotal:null,completedLast7Days:null,
+ });
  await fs.writeFile(statePath,'{');
  assert.equal((await (await readReport()).json()).narration,null);
  }finally{await stats.stop();await new Promise(r=>server.close(r));await fs.rm(dir,{recursive:true,force:true});}

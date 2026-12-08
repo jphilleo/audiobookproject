@@ -31,6 +31,8 @@ const analytics = await installAnalytics(app, {
     ...CATALOG.map(bookUrl), ...CATALOG.map(b=>`/library/authors/${b.authorSlug}`)],
   books: CATALOG.map(b=>b.slug),
   bookTitles: new Map(CATALOG.map(({slug, title}) => [slug, title])),
+  narrationDir: process.env.NARRATION_WORKER_DIR || path.join(path.dirname(lib.DATA_DIR), 'narration'),
+  converterStatus: () => lib.converterQueueStatus(publishedBooks()),
 });
 if (DEV) devReload(app, root);
 // Pages: converter landing pages share views/app.html; info pages have their own views. All share the header/footer partials.
