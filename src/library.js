@@ -8,6 +8,7 @@ import { parseEpub } from "./epub.js";
 import { parsePdf } from "./pdf.js";
 import { chunkText, chapterChunks, synthesize, SAMPLE_RATE } from "./tts.js";
 import { floatToPcm16, silence, encodeChapter, buildAudiobook } from "./audio.js";
+import { summarizeConverterQueue } from "./converter-status.js";
 
 export const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(import.meta.dirname, "..", "data", "books"));
 
@@ -103,6 +104,7 @@ export async function addBook(buffer, filename, ownerId) {
 }
 
 export const getBook = (id) => books.get(id);
+export const converterQueueStatus = (publicBooks) => summarizeConverterQueue(books.values(), publicBooks);
 // Each browser only ever sees its own books (identified by an anonymous cookie, not an account).
 export const listBooks = (ownerId) => [...books.values()].filter((b) => b.ownerId === ownerId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 
